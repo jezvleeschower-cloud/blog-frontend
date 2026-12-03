@@ -1,0 +1,77 @@
+# Plantilla: la imagen oficial de nginx sustituye ${METRICS_PUBLIC_URL} al arrancar
+# (solo variables de entorno definidas; $host, $uri, etc. quedan intactas).
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    server_tokens off;
+
+    # IP real del cliente: en producción Caddy (red interna de Docker) es el único que llega
+    # aquí y ya fija X-Forwarded-For con la IP del visitante (ignora la que mande el cliente).
+    # Sin esto, el límite de intentos de login vería a todos con la IP del proxy.
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    set_real_ip_from 192.168.0.0/16;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    # DNS interno de Docker: permite resolver servicios opcionales al vuelo (sin que nginx
+    # falle al arrancar si el servicio de métricas no está levantado).
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    gzip on;
+    gzip_comp_level 6;
+    gzip_min_length 1024;
+    gzip_types text/css application/javascript application/json image/svg+xml text/plain;
+
+    # Cabeceras de seguridad. CSP:
+    # - script-src 'self': sin scripts en línea ni de terceros (el tema va en /theme.js).
+    # - style-src 'unsafe-inline': React usa atributos style (ancho de barras, color de etiqueta).
+    # - connect-src: la API (mismo origen) y el colector del beacon de métricas.
+    # - frame-ancestors 'none': el sitio no se puede incrustar (clickjacking).
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${METRICS_PUBLIC_URL}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+    add_header X-Frame-Options DENY always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    # API y archivos subidos → backend
+    location ~ ^/(public|media|auth|admin)(/|$) {
+        proxy_pass ${API_UPSTREAM};
+        proxy_set_header Host $host;
+        # Una sola IP (la ya validada arriba): el backend no puede ser engañado con una lista.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 6m;
+    }
+
+    # Beacon de métricas por el MISMO dominio: así el servicio metrics-navigation (y su GraphQL)
+    # no se expone a internet; solo se reenvía este endpoint de ingesta.
+    location = /v1/collect {
+        set $metrics_upstream http://metrics:8000;
+        proxy_pass $metrics_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        client_max_body_size 64k;
+    }
+
+    # Recursos con hash en el nombre: caché larga. (add_header en un location reemplaza los
+    # del server, por eso se repiten aquí las de seguridad.)
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        try_files $uri =404;
+    }
+
+    # SPA: cualquier otra ruta sirve index.html (React Router decide)
+    location / {
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache";
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${METRICS_PUBLIC_URL}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header X-Frame-Options DENY always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    }
+}
